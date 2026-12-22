@@ -30,12 +30,12 @@ from tkinter import ttk
 
 IS_WINDOWS = sys.platform == "win32"
 
-try:
-    import winsound if IS_WINDOWS else None  # type: ignore
-except Exception:
-    winsound = None
-if not IS_WINDOWS:
-    winsound = None
+winsound = None
+if IS_WINDOWS:
+    try:
+        import winsound
+    except Exception:
+        pass
 
 
 NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 -> 1970-01-01 in seconds
