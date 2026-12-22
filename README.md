@@ -1,6 +1,6 @@
 # Beijing 00:00 Timing Helper (+ ADB Auto-Tap)
 
-A lightweight, open-source desktop tool for **Windows & Linux** (pure Python — **zero external `pip` packages**) designed to help you hit **00:00:00 Beijing Time (UTC+8)** with millisecond accuracy.
+A lightweight, open-source desktop tool for **Windows, Linux & macOS** (pure Python — **zero external `pip` packages** required to run) designed to help you hit **00:00:00 Beijing Time (UTC+8)** with millisecond accuracy.
 
 Built for the **100% official Xiaomi HyperOS bootloader unlock process** — no account logins, no token extraction, and no API spoofing. It syncs directly with NTP atomic clocks and either gives you a visual/audio cue or fires a single, sub-millisecond-timed **ADB tap** (USB or Wi-Fi) on the **Apply for unlocking** button in the Xiaomi Community app.
 
@@ -8,15 +8,15 @@ Built for the **100% official Xiaomi HyperOS bootloader unlock process** — no 
 
 ## Features
 
-- **Cross-Platform (Windows & Linux):** Download a standalone binary from [Releases](../../releases) or run `beijing_timer.py` directly from source.
-- **True NTP Atomic Clock Sync:** Queries `time.google.com`, `pool.ntp.org`, `ptbtime1.ptb.de`, and `ptbtime2.ptb.de` directly — ignores inaccurate system clocks and shows offset + round-trip latency (RTT).
+- **Cross-Platform (Windows, Linux & macOS):** Download a standalone binary from [Releases](../../releases) or run `beijing_timer.py` directly from source.
+- **True NTP Atomic Clock Sync:** Queries `time.google.com`, `pool.ntp.org`, `ptbtime1.ptb.de`, and `ptbtime2.ptb.de` directly — ignores inaccurate system clocks and displays clock offset + round-trip latency (RTT).
 - **Automatic Re-Sync:** Refreshes NTP time automatically 2 minutes before midnight Beijing Time.
 - **Automatic Timezone & DST Handling:** Live **Beijing Time (UTC+8)** alongside your **local time** down to the millisecond:
   - **UTC:** `16:00:00`
   - **CET (UTC+1) / CEST (UTC+2):** `17:00:00` / `18:00:00`
   - **EST (UTC-5) / EDT (UTC-4):** `11:00:00` / `12:00:00`
 - **Adjustable Lead Time (ms):** Compensates for network latency (and human reaction time when tapping manually).
-- **Visual & Audio Countdown:** Beep cues at `5 – 4 – 3 – 2 – 1`, followed by a green flash and high-pitched tone at `0.000`.
+- **Visual & Native Audio Countdown:** Beep cues at `5 – 4 – 3 – 2 – 1`, followed by a green flash and high-pitched tone at `0.000` (native audio via `winsound` on Windows, `afplay` on macOS, and PipeWire/PulseAudio/ALSA on Linux).
 - **10-Second Practice Mode:** Safely test your setup and measure manual reaction time using the `Space` key.
 - **Precision ADB Auto-Tap (USB & Wi-Fi):**
   - **One-click button auto-detection** (`com.mi.global.bbs:id/btnApply` / *"Apply for unlocking"*) via `uiautomator dump`.
@@ -30,21 +30,26 @@ Built for the **100% official Xiaomi HyperOS bootloader unlock process** — no 
 
 ### Option 1: Prebuilt Standalone Binaries (Easiest)
 
-Download the latest binary for your OS from the **[Releases](../../releases)** page:
+Download the latest build for your OS from the **[Releases](../../releases)** page (built automatically via GitHub Actions with `SHA256SUMS.txt`):
 
-- **Windows:** Double-click `Beijing-Timing-Helper-Windows-x64.exe`
-- **Linux:**
+- **Windows (x64):** Double-click `Beijing-Timing-Helper-Windows-x64.exe`
+- **Linux (x64):**
   ```bash
   chmod +x Beijing-Timing-Helper-Linux-x64
   ./Beijing-Timing-Helper-Linux-x64
   ```
+- **macOS (Apple Silicon):** Unzip `Beijing-Timing-Helper-macOS-arm64.zip`. Since the app is open-source and not Apple-notarized, clear the quarantine attribute once before opening:
+  ```bash
+  xattr -cr "Beijing Timing Helper.app"
+  open "Beijing Timing Helper.app"
+  ```
 
 ### Option 2: Run from Source (Python 3.10+)
 
-No `pip install` needed — only Python's standard library (`tkinter`).
+No `pip install` needed — uses only Python's standard library (`tkinter`).
 
 - **Windows:** Double-click **`start_timer.bat`** (or run `python beijing_timer.py`).
-- **Linux:** Make sure Tkinter is installed, then run **`./start_timer.sh`** (or `python3 beijing_timer.py`):
+- **Linux:** Ensure Tkinter is installed, then run **`./start_timer.sh`** (or `python3 beijing_timer.py`):
   ```bash
   # Ubuntu / Debian / Mint
   sudo apt install python3-tk
@@ -55,11 +60,13 @@ No `pip install` needed — only Python's standard library (`tkinter`).
   # Fedora
   sudo dnf install python3-tkinter
   ```
+- **macOS:** Run `python3 beijing_timer.py` (if using Homebrew Python, install Tkinter with `brew install python-tk`).
 
 ### Optional: Requirements for ADB Auto-Tap
 
 1. **Install ADB (Android Platform Tools):**
    - **Windows:** `winget install Google.PlatformTools`
+   - **macOS:** `brew install --cask android-platform-tools`
    - **Ubuntu / Debian:** `sudo apt install android-tools-adb` *(add user to `plugdev` if needed)*
    - **Arch Linux:** `sudo pacman -S android-tools`
    - **Fedora:** `sudo dnf install android-tools`
@@ -108,7 +115,8 @@ No `pip install` needed — only Python's standard library (`tkinter`).
 
 - **`USB debugging (Security settings) is OFF`:** Enable it in HyperOS Developer Options (requires a signed-in Mi Account and an inserted SIM card).
 - **`adb not found`:** Install Android Platform Tools for your OS (see above) and restart the app.
-- **Linux USB device not detected (`no permissions`):** Install `android-udev` (Arch) / `android-sdk-platform-tools-common` (Debian/Ubuntu), reconnect USB, and accept the RSA prompt on your phone.
+- **Linux USB device not detected (`no permissions`):** Install `android-udev` (Arch) or `android-sdk-platform-tools-common` (Debian/Ubuntu), reconnect USB, and accept the RSA prompt on your phone.
+- **macOS says the app is "damaged" or from an unidentified developer:** Run `xattr -cr "Beijing Timing Helper.app"` in Terminal to remove the macOS Gatekeeper quarantine flag.
 - **Button not found:** Make sure the phone is unlocked and the Xiaomi Community app is in the foreground on the *Unlock bootloader* page.
 - **App says "Quota limit reached":** Check *Developer Options → Mi Unlock Status → Add account and device* anyway — the app occasionally shows a false quota error even when approval went through.
 
@@ -119,7 +127,8 @@ No `pip install` needed — only Python's standard library (`tkinter`).
 | File | Description |
 | --- | --- |
 | `beijing_timer.py` | Main cross-platform application (Tkinter GUI, SNTP client, high-precision trigger, ADB control) |
+| `scripts/generate_icons.py` | Generates `.ico`, `.icns`, and `.png` app icons during CI builds (or converts custom `assets/icon.png`) |
 | `start_timer.bat` | Windowless Windows launcher (`pythonw.exe`) |
-| `start_timer.sh` | Linux launcher with `tkinter` check |
-| `.github/workflows/release.yml` | Automated Windows `.exe` & Linux binary builds on GitHub Releases |
+| `start_timer.sh` | Linux launcher with `tkinter` availability check |
+| `.github/workflows/release.yml` | Automated Windows, Linux & macOS builds with GitHub Releases + `SHA256SUMS.txt` |
 | `README.md` | Documentation & checklist |
