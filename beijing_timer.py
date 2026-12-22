@@ -1,6 +1,6 @@
 """
-Beijing Midnight Timing Helper + ADB Auto-Tap (Windows & Linux, USB & Wi-Fi)
-----------------------------------------------------------------------------
+Beijing Midnight Timing Helper + ADB Auto-Tap (Windows, Linux & macOS)
+----------------------------------------------------------------------
 Precision NTP-synchronized desktop tool (zero external pip dependencies).
 - Syncs directly via SNTP/NTP against Google / pool.ntp.org / PTB atomic clocks
 - Accurately converts 00:00:00 Beijing Time (UTC+8) to your local timezone
@@ -29,13 +29,14 @@ from datetime import datetime, timedelta, timezone
 from tkinter import ttk
 
 IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
 
 winsound = None
 if IS_WINDOWS:
     try:
-        import winsound
-    except Exception:
-        pass
+        import winsound  # type: ignore
+    except ImportError:
+        winsound = None
 
 
 NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 -> 1970-01-01 in seconds
@@ -52,6 +53,12 @@ DEFAULT_TAP_X = 600
 DEFAULT_TAP_Y = 2414
 
 
+def resource_path(rel_path: str) -> str:
+    """Resolve bundled asset paths for both PyInstaller and source runs."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel_path)
+
+
 def _subprocess_kwargs() -> dict:
     """Return Windows-only creationflags safely without breaking POSIX."""
     if IS_WINDOWS:
@@ -60,7 +67,7 @@ def _subprocess_kwargs() -> dict:
 
 
 def find_adb() -> str | None:
-    """Locate adb in PATH or common Windows/Linux installation directories."""
+    """Locate adb in PATH or common Windows/macOS/Linux installation directories."""
     found = shutil.which("adb")
     if found:
         return found
@@ -81,6 +88,16 @@ def find_adb() -> str | None:
             for root_dir, _, files in os.walk(winget_root):
                 if "adb.exe" in files:
                     return os.path.join(root_dir, "adb.exe")
+    elif IS_MACOS:
+        candidates = [
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
+            os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
+            os.path.expanduser("~/platform-tools/adb"),
+        ]
+        for path in candidates:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
     else:
         candidates = [
             "/usr/bin/adb",
@@ -97,9 +114,10 @@ def find_adb() -> str | None:
     return None
 
 
-def find_linux_audio_player() -> str | None:
-    """Find an available CLI audio player on Linux (PipeWire, PulseAudio, ALSA)."""
-    for player in ("pw-play", "paplay", "aplay"):
+def find_posix_audio_player() -> str | None:
+    """Find an available CLI audio player on macOS (afplay) or Linux (PipeWire/Pulse/ALSA)."""
+    players = ("afplay",) if IS_MACOS else ("pw-play", "paplay", "aplay")
+    for player in players:
         found = shutil.which(player)
         if found:
             return found
@@ -221,11 +239,13 @@ class TimingHelperApp:
         self.root.geometry("720x840")
         self.root.minsize(660, 760)
         self.root.configure(bg="#12141a")
+        self._icon_img: tk.PhotoImage | None = None
+        self._apply_window_icon()
 
         self.ui_font, self.mono_font = self._select_fonts()
 
-        # Cross-platform audio cache for Linux
-        self.linux_player = None if IS_WINDOWS else find_linux_audio_player()
+        # Cross-platform audio cache for Linux & macOS
+        self.posix_player = None if IS_WINDOWS else find_posix_audio_player()
         self._wav_cache: dict[tuple[int, int], str] = {}
         self._wav_lock = threading.Lock()
 
@@ -274,10 +294,33 @@ class TimingHelperApp:
         self.refresh_adb_devices()
         self._tick()
 
+    def _apply_window_icon(self) -> None:
+        try:
+            ico_path = resource_path(os.path.join("assets", "icon.ico"))
+            png_path = resource_path(os.path.join("assets", "icon.png"))
+            if IS_WINDOWS and os.path.isfile(ico_path):
+                self.root.iconbitmap(ico_path)
+            if os.path.isfile(png_path):
+                self._icon_img = tk.PhotoImage(file=png_path)
+                self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
+
     def _select_fonts(self) -> tuple[str, str]:
         if IS_WINDOWS:
             return "Segoe UI", "Consolas"
         available = set(tkfont.families())
+        if IS_MACOS:
+            ui = next(
+                (f for f in ("SF Pro Text", "Helvetica Neue", "Helvetica") if f in available),
+                "TkDefaultFont",
+            )
+            mono = next(
+                (f for f in ("SF Mono", "Menlo", "Monaco") if f in available),
+                "TkFixedFont",
+            )
+            return ui, mono
+
         ui = next(
             (
                 f
@@ -817,12 +860,12 @@ class TimingHelperApp:
             ).start()
             return
 
-        if self.linux_player:
-            def play_linux() -> None:
+        if self.posix_player:
+            def play_posix() -> None:
                 try:
                     wav_path = self._get_or_create_wav(freq, duration_ms)
                     subprocess.run(
-                        [self.linux_player, wav_path],
+                        [self.posix_player, wav_path],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=2.0,
@@ -830,7 +873,7 @@ class TimingHelperApp:
                 except Exception:
                     self.root.after(0, self.root.bell)
 
-            threading.Thread(target=play_linux, daemon=True).start()
+            threading.Thread(target=play_posix, daemon=True).start()
         else:
             self.root.after(0, self.root.bell)
 
@@ -927,11 +970,12 @@ class TimingHelperApp:
 
     def refresh_adb_devices(self) -> None:
         if not self.adb_path:
-            install_hint = (
-                "winget install Google.PlatformTools"
-                if IS_WINDOWS
-                else "install android-tools / adb via your package manager"
-            )
+            if IS_WINDOWS:
+                install_hint = "winget install Google.PlatformTools"
+            elif IS_MACOS:
+                install_hint = "brew install --cask android-platform-tools"
+            else:
+                install_hint = "install android-tools / android-tools-adb"
             self._set_adb_status(
                 f"adb not found. Please install Android Platform Tools ({install_hint}).",
                 "#ff6b6b",
