@@ -1,71 +1,108 @@
 """
-Beijing Midnight Timing Helper + ADB Auto-Tap (USB & WLAN)
-----------------------------------------------------------
-Präzises, NTP-synchronisiertes Desktop-Tool für Windows (zero external dependencies).
-- Synchronisiert direkt per SNTP/NTP gegen PTB-Atomuhr / Google / pool.ntp.org
-- Rechnet exakt 00:00:00 Beijing Time (UTC+8) in lokale Zeit (MEZ/MESZ) um
-- Optionaler präziser ADB-Single-Tap (USB oder WLAN) mit vorgewärmter ADB-Shell
-  und High-Resolution-Trigger-Thread (<1 ms Zeitgenauigkeit)
-- Automatische Erkennung des Buttons „Anfrage zur Freischaltung“
-  (com.mi.global.bbs:id/btnApply) per uiautomator dump
+Beijing Midnight Timing Helper + ADB Auto-Tap (Windows & Linux, USB & Wi-Fi)
+----------------------------------------------------------------------------
+Precision NTP-synchronized desktop tool (zero external pip dependencies).
+- Syncs directly via SNTP/NTP against Google / pool.ntp.org / PTB atomic clocks
+- Accurately converts 00:00:00 Beijing Time (UTC+8) to your local timezone
+- Optional precision ADB single-tap (USB or Wi-Fi) using a pre-warmed ADB shell
+  and a high-resolution trigger thread (<1 ms timing precision)
+- Automatic detection of the "Apply for unlocking" button
+  (com.mi.global.bbs:id/btnApply) via uiautomator dump
 """
 
+import math
 import os
 import re
 import shutil
 import socket
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
+import wave
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from tkinter import ttk
 
+IS_WINDOWS = sys.platform == "win32"
+
 try:
-    import winsound
-except ImportError:
+    import winsound if IS_WINDOWS else None  # type: ignore
+except Exception:
+    winsound = None
+if not IS_WINDOWS:
     winsound = None
 
 
 NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 -> 1970-01-01 in seconds
 NTP_SERVERS = [
-    "ptbtime1.ptb.de",
-    "ptbtime2.ptb.de",
     "time.google.com",
     "pool.ntp.org",
+    "ptbtime1.ptb.de",
+    "ptbtime2.ptb.de",
 ]
 BEIJING_TZ = timezone(timedelta(hours=8))
 
-# Standard-Koordinaten vom POCO F8 Ultra (1200x2608, com.mi.global.bbs:id/btnApply)
+# Default coordinates (1200x2608 display, com.mi.global.bbs:id/btnApply)
 DEFAULT_TAP_X = 600
 DEFAULT_TAP_Y = 2414
 
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+def _subprocess_kwargs() -> dict:
+    """Return Windows-only creationflags safely without breaking POSIX."""
+    if IS_WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
 
 
 def find_adb() -> str | None:
-    """Sucht adb.exe im PATH oder in typischen Windows-Installationspfaden."""
+    """Locate adb in PATH or common Windows/Linux installation directories."""
     found = shutil.which("adb")
     if found:
         return found
 
-    candidates = [
-        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
-        os.path.expandvars(r"%USERPROFILE%\platform-tools\adb.exe"),
-        r"C:\platform-tools\adb.exe",
-        r"C:\adb\adb.exe",
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    if IS_WINDOWS:
+        candidates = [
+            os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
+            os.path.expandvars(r"%USERPROFILE%\platform-tools\adb.exe"),
+            r"C:\platform-tools\adb.exe",
+            r"C:\adb\adb.exe",
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
 
-    winget_root = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages")
-    if os.path.isdir(winget_root):
-        for root_dir, _, files in os.walk(winget_root):
-            if "adb.exe" in files:
-                return os.path.join(root_dir, "adb.exe")
+        winget_root = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages")
+        if os.path.isdir(winget_root):
+            for root_dir, _, files in os.walk(winget_root):
+                if "adb.exe" in files:
+                    return os.path.join(root_dir, "adb.exe")
+    else:
+        candidates = [
+            "/usr/bin/adb",
+            "/usr/local/bin/adb",
+            os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
+            os.path.expanduser("~/platform-tools/adb"),
+            os.path.expanduser("~/.local/bin/adb"),
+            "/opt/android-sdk/platform-tools/adb",
+        ]
+        for path in candidates:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+
+    return None
+
+
+def find_linux_audio_player() -> str | None:
+    """Find an available CLI audio player on Linux (PipeWire, PulseAudio, ALSA)."""
+    for player in ("pw-play", "paplay", "aplay"):
+        found = shutil.which(player)
+        if found:
+            return found
     return None
 
 
@@ -86,12 +123,12 @@ def run_adb(
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
-        creationflags=CREATE_NO_WINDOW,
+        **_subprocess_kwargs(),
     )
 
 
 def query_ntp_once(server: str, timeout: float = 2.0) -> tuple[float, float]:
-    """Führt eine einzelne SNTP-Abfrage aus -> (offset_sec, rtt_sec)."""
+    """Perform a single SNTP query -> (offset_sec, rtt_sec)."""
     packet = bytearray(48)
     packet[0] = 0x23
 
@@ -104,7 +141,7 @@ def query_ntp_once(server: str, timeout: float = 2.0) -> tuple[float, float]:
         t4_mono = time.perf_counter()
 
     if len(data) < 48:
-        raise ValueError("Ungültige NTP-Antwort")
+        raise ValueError("Invalid NTP response")
 
     t4_wall = t1_wall + (t4_mono - t1_mono)
     unpacked = struct.unpack("!12I", data[:48])
@@ -117,7 +154,7 @@ def query_ntp_once(server: str, timeout: float = 2.0) -> tuple[float, float]:
 
 
 def sync_ntp_best() -> tuple[float, float, str]:
-    """Fragt mehrere NTP-Server ab und wählt die Messung mit geringster RTT."""
+    """Query multiple NTP servers and pick the sample with the lowest RTT."""
     best: tuple[float, float, str] | None = None
     last_err: Exception | None = None
 
@@ -133,12 +170,12 @@ def sync_ntp_best() -> tuple[float, float, str]:
             break
 
     if best is None:
-        raise RuntimeError(f"NTP-Synchronisation fehlgeschlagen: {last_err}")
+        raise RuntimeError(f"NTP synchronization failed: {last_err}")
     return best
 
 
 def parse_apply_button(xml_text: str) -> tuple[int, int, str] | None:
-    """Findet com.mi.global.bbs:id/btnApply oder passenden Button-Text im XML."""
+    """Find com.mi.global.bbs:id/btnApply or matching button text in UI XML."""
     start = xml_text.find("<?xml")
     if start == -1:
         start = xml_text.find("<hierarchy")
@@ -155,7 +192,12 @@ def parse_apply_button(xml_text: str) -> tuple[int, int, str] | None:
             break
         if any(
             kw in text.lower()
-            for kw in ("anfrage zur freischaltung", "apply for unlocking", "beantragen")
+            for kw in (
+                "apply for unlocking",
+                "anfrage zur freischaltung",
+                "beantragen",
+                "solicitar desbloqueo",
+            )
         ):
             best_node = node
 
@@ -175,10 +217,17 @@ def parse_apply_button(xml_text: str) -> tuple[int, int, str] | None:
 class TimingHelperApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Beijing 00:00 Timing-Helper + ADB Auto-Tap")
-        self.root.geometry("690x820")
-        self.root.minsize(640, 760)
+        self.root.title("Beijing 00:00 Timing Helper + ADB Auto-Tap")
+        self.root.geometry("720x840")
+        self.root.minsize(660, 760)
         self.root.configure(bg="#12141a")
+
+        self.ui_font, self.mono_font = self._select_fonts()
+
+        # Cross-platform audio cache for Linux
+        self.linux_player = None if IS_WINDOWS else find_linux_audio_player()
+        self._wav_cache: dict[tuple[int, int], str] = {}
+        self._wav_lock = threading.Lock()
 
         # Monotonic-anchored NTP clock state
         self.lock = threading.Lock()
@@ -209,7 +258,7 @@ class TimingHelperApp:
         self.last_beep_second: int | None = None
         self.go_triggered_for_target: float | None = None
         self.flash_until_mono: float = 0.0
-        self.last_flash_text: str = "JETZT TIPPEN!"
+        self.last_flash_text: str = "TAP NOW!"
         self.auto_resynced_for_target: float | None = None
 
         # High-precision trigger thread control
@@ -225,6 +274,33 @@ class TimingHelperApp:
         self.refresh_adb_devices()
         self._tick()
 
+    def _select_fonts(self) -> tuple[str, str]:
+        if IS_WINDOWS:
+            return "Segoe UI", "Consolas"
+        available = set(tkfont.families())
+        ui = next(
+            (
+                f
+                for f in ("Inter", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans")
+                if f in available
+            ),
+            "TkDefaultFont",
+        )
+        mono = next(
+            (
+                f
+                for f in (
+                    "JetBrains Mono",
+                    "Ubuntu Mono",
+                    "DejaVu Sans Mono",
+                    "Liberation Mono",
+                )
+                if f in available
+            ),
+            "TkFixedFont",
+        )
+        return ui, mono
+
     def now_utc(self) -> float:
         with self.lock:
             return self.anchor_utc + (time.perf_counter() - self.anchor_mono)
@@ -235,6 +311,8 @@ class TimingHelperApp:
         fg = "#eef1f7"
         muted = "#94a0b8"
         accent = "#4f8cff"
+        ui = self.ui_font
+        mono = self.mono_font
 
         style = ttk.Style()
         style.theme_use("clam")
@@ -244,7 +322,31 @@ class TimingHelperApp:
             fieldbackground="#262c3a",
             background="#262c3a",
             foreground=fg,
+            arrowcolor=fg,
         )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", "#262c3a")],
+            selectbackground=[("readonly", "#262c3a")],
+            selectforeground=[("readonly", fg)],
+        )
+        self.root.option_add("*TCombobox*Listbox.background", "#262c3a")
+        self.root.option_add("*TCombobox*Listbox.foreground", fg)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", accent)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+        btn_opts = {
+            "relief": "flat",
+            "bd": 0,
+            "highlightthickness": 0,
+            "cursor": "hand2",
+        }
+        chk_opts = {
+            "highlightthickness": 0,
+            "bd": 0,
+            "selectcolor": "#262c3a",
+            "activebackground": card,
+        }
 
         # Header
         header = tk.Frame(self.root, bg=bg)
@@ -252,34 +354,33 @@ class TimingHelperApp:
 
         tk.Label(
             header,
-            text="Beijing 00:00 Timing-Helper + ADB",
-            font=("Segoe UI", 16, "bold"),
+            text="Beijing 00:00 Timing Helper + ADB",
+            font=(ui, 16, "bold"),
             fg=fg,
             bg=bg,
         ).pack(side="left")
 
         self.sync_btn = tk.Button(
             header,
-            text="NTP neu syncen",
+            text="Re-Sync NTP",
             command=self.start_ntp_sync,
             bg="#262c3a",
             fg=fg,
             activebackground="#343c4f",
             activeforeground=fg,
-            relief="flat",
             padx=12,
             pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            font=(ui, 9, "bold"),
+            **btn_opts,
         )
         self.sync_btn.pack(side="right")
 
         # NTP Status Bar
-        self.ntp_status_var = tk.StringVar(value="Synchronisiere mit NTP-Atomuhr …")
+        self.ntp_status_var = tk.StringVar(value="Syncing with NTP atomic clock...")
         self.ntp_status_lbl = tk.Label(
             self.root,
             textvariable=self.ntp_status_var,
-            font=("Consolas", 9),
+            font=(mono, 9),
             fg="#f5c542",
             bg=bg,
             anchor="w",
@@ -296,8 +397,8 @@ class TimingHelperApp:
         beijing_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         tk.Label(
             beijing_card,
-            text="PEKING (UTC+8)",
-            font=("Segoe UI", 9, "bold"),
+            text="BEIJING (UTC+8)",
+            font=(ui, 9, "bold"),
             fg=muted,
             bg=card,
         ).pack(anchor="w")
@@ -305,18 +406,18 @@ class TimingHelperApp:
         tk.Label(
             beijing_card,
             textvariable=self.beijing_time_var,
-            font=("Consolas", 19, "bold"),
+            font=(mono, 18, "bold"),
             fg=accent,
             bg=card,
         ).pack(anchor="w", pady=(3, 0))
 
         local_card = tk.Frame(clocks, bg=card, padx=14, pady=10)
         local_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        self.local_tz_title = tk.StringVar(value="LOKALE ZEIT")
+        self.local_tz_title = tk.StringVar(value="LOCAL TIME")
         tk.Label(
             local_card,
             textvariable=self.local_tz_title,
-            font=("Segoe UI", 9, "bold"),
+            font=(ui, 9, "bold"),
             fg=muted,
             bg=card,
         ).pack(anchor="w")
@@ -324,7 +425,7 @@ class TimingHelperApp:
         tk.Label(
             local_card,
             textvariable=self.local_time_var,
-            font=("Consolas", 19, "bold"),
+            font=(mono, 18, "bold"),
             fg=fg,
             bg=card,
         ).pack(anchor="w", pady=(3, 0))
@@ -333,11 +434,11 @@ class TimingHelperApp:
         self.countdown_panel = tk.Frame(self.root, bg=card, padx=18, pady=14)
         self.countdown_panel.pack(fill="x", padx=20, pady=(0, 10))
 
-        self.mode_var = tk.StringVar(value="COUNTDOWN BIS TIPP-ZEITPUNKT")
+        self.mode_var = tk.StringVar(value="COUNTDOWN TO TAP TIME")
         self.mode_lbl = tk.Label(
             self.countdown_panel,
             textvariable=self.mode_var,
-            font=("Segoe UI", 10, "bold"),
+            font=(ui, 10, "bold"),
             fg=muted,
             bg=card,
         )
@@ -347,7 +448,7 @@ class TimingHelperApp:
         self.countdown_lbl = tk.Label(
             self.countdown_panel,
             textvariable=self.countdown_var,
-            font=("Consolas", 38, "bold"),
+            font=(mono, 36, "bold"),
             fg=fg,
             bg=card,
         )
@@ -357,7 +458,7 @@ class TimingHelperApp:
         self.target_detail_lbl = tk.Label(
             self.countdown_panel,
             textvariable=self.target_detail_var,
-            font=("Segoe UI", 9),
+            font=(ui, 9),
             fg=muted,
             bg=card,
         )
@@ -371,8 +472,8 @@ class TimingHelperApp:
         top_ctrl.pack(fill="x")
         tk.Label(
             top_ctrl,
-            text="Vorlauf (Netzlatenz-Ausgleich; für ADB meist 200–350 ms):",
-            font=("Segoe UI", 9, "bold"),
+            text="Lead Time (network latency offset; ~200–350 ms for ADB):",
+            font=(ui, 9, "bold"),
             fg=fg,
             bg=card,
         ).pack(side="left")
@@ -381,7 +482,7 @@ class TimingHelperApp:
         tk.Label(
             top_ctrl,
             textvariable=self.lead_label_var,
-            font=("Consolas", 11, "bold"),
+            font=(mono, 11, "bold"),
             fg="#38d996",
             bg=card,
         ).pack(side="right")
@@ -408,23 +509,21 @@ class TimingHelperApp:
                 fg=fg,
                 activebackground="#343c4f",
                 activeforeground=fg,
-                relief="flat",
                 padx=9,
                 pady=3,
-                font=("Consolas", 9),
-                cursor="hand2",
+                font=(mono, 9),
+                **btn_opts,
             ).pack(side="left", padx=(0, 5))
 
         tk.Checkbutton(
             presets,
-            text="Ton (5-4-3-2-1-GO)",
+            text="Sound (5-4-3-2-1-GO)",
             variable=self.sound_enabled,
             bg=card,
             fg=fg,
-            selectcolor="#262c3a",
-            activebackground=card,
             activeforeground=fg,
-            font=("Segoe UI", 9),
+            font=(ui, 9),
+            **chk_opts,
         ).pack(side="right")
 
         # --- ADB AUTO-TAP CARD ---
@@ -435,31 +534,30 @@ class TimingHelperApp:
         adb_hdr.pack(fill="x", pady=(0, 6))
         tk.Label(
             adb_hdr,
-            text="ADB Auto-Tap (USB & WLAN)",
-            font=("Segoe UI", 10, "bold"),
+            text="ADB Auto-Tap (USB & Wi-Fi)",
+            font=(ui, 10, "bold"),
             fg=fg,
             bg=card,
         ).pack(side="left")
 
         self.arm_btn = tk.Checkbutton(
             adb_hdr,
-            text="ADB Auto-Tap SCHARF SCHALTEN",
+            text="ARM ADB Auto-Tap",
             variable=self.adb_armed,
             command=self._on_arm_toggle,
             bg=card,
             fg="#ffd166",
-            selectcolor="#262c3a",
-            activebackground=card,
             activeforeground="#ffd166",
-            font=("Segoe UI", 9, "bold"),
+            font=(ui, 9, "bold"),
             cursor="hand2",
+            **chk_opts,
         )
         self.arm_btn.pack(side="right")
 
         # Device selector row
         dev_row = tk.Frame(adb_card, bg=card)
         dev_row.pack(fill="x", pady=(0, 6))
-        tk.Label(dev_row, text="Gerät:", font=("Segoe UI", 9), fg=muted, bg=card).pack(
+        tk.Label(dev_row, text="Device:", font=(ui, 9), fg=muted, bg=card).pack(
             side="left"
         )
         self.device_combo = ttk.Combobox(
@@ -469,36 +567,36 @@ class TimingHelperApp:
             width=26,
         )
         self.device_combo.pack(side="left", padx=(6, 6))
-        self.device_combo.bind("<<ComboboxSelected>>", lambda _e: self._check_device_caps())
+        self.device_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._check_device_caps()
+        )
 
         tk.Button(
             dev_row,
-            text="Aktualisieren",
+            text="Refresh",
             command=self.refresh_adb_devices,
             bg="#262c3a",
             fg=fg,
             activebackground="#343c4f",
             activeforeground=fg,
-            relief="flat",
             padx=9,
             pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            font=(ui, 9),
+            **btn_opts,
         ).pack(side="left", padx=(0, 6))
 
         tk.Button(
             dev_row,
-            text="USB -> WLAN (Port 5555)",
+            text="USB -> Wi-Fi (Port 5555)",
             command=self.enable_wifi_from_usb,
             bg="#262c3a",
             fg="#7dd3fc",
             activebackground="#343c4f",
             activeforeground="#7dd3fc",
-            relief="flat",
             padx=9,
             pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            font=(ui, 9),
+            **btn_opts,
         ).pack(side="right")
 
         # Direct Wi-Fi ADB connect row
@@ -506,8 +604,8 @@ class TimingHelperApp:
         wifi_row.pack(fill="x", pady=(0, 6))
         tk.Label(
             wifi_row,
-            text="WLAN-ADB (IP:Port):",
-            font=("Segoe UI", 9),
+            text="Wi-Fi ADB (IP:Port):",
+            font=(ui, 9),
             fg=muted,
             bg=card,
         ).pack(side="left")
@@ -518,29 +616,29 @@ class TimingHelperApp:
             fg=fg,
             insertbackground=fg,
             relief="flat",
-            font=("Consolas", 9),
+            highlightthickness=0,
+            font=(mono, 9),
             width=24,
         ).pack(side="left", padx=(6, 6), ipady=3)
         tk.Button(
             wifi_row,
-            text="Verbinden",
+            text="Connect",
             command=self.connect_wifi_adb,
             bg="#262c3a",
             fg=fg,
             activebackground="#343c4f",
             activeforeground=fg,
-            relief="flat",
             padx=10,
             pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            font=(ui, 9),
+            **btn_opts,
         ).pack(side="left")
 
-        # Coordinates + detect + test tap row
+        # Coordinates + detect + latency row
         coord_row = tk.Frame(adb_card, bg=card)
         coord_row.pack(fill="x", pady=(2, 6))
         tk.Label(
-            coord_row, text="Button X / Y:", font=("Segoe UI", 9), fg=muted, bg=card
+            coord_row, text="Button X / Y:", font=(ui, 9), fg=muted, bg=card
         ).pack(side="left")
         tk.Entry(
             coord_row,
@@ -549,7 +647,8 @@ class TimingHelperApp:
             fg=fg,
             insertbackground=fg,
             relief="flat",
-            font=("Consolas", 9),
+            highlightthickness=0,
+            font=(mono, 9),
             width=6,
             justify="center",
         ).pack(side="left", padx=(6, 4), ipady=3)
@@ -560,51 +659,50 @@ class TimingHelperApp:
             fg=fg,
             insertbackground=fg,
             relief="flat",
-            font=("Consolas", 9),
+            highlightthickness=0,
+            font=(mono, 9),
             width=6,
             justify="center",
         ).pack(side="left", padx=(0, 8), ipady=3)
 
         tk.Button(
             coord_row,
-            text="Button automatisch erkennen",
+            text="Auto-Detect Button",
             command=self.detect_apply_button,
             bg="#262c3a",
             fg="#38d996",
             activebackground="#343c4f",
             activeforeground="#38d996",
-            relief="flat",
             padx=10,
             pady=3,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            font=(ui, 9, "bold"),
+            **btn_opts,
         ).pack(side="left", padx=(0, 6))
 
         tk.Button(
             coord_row,
-            text="ADB-Latenz messen",
+            text="Measure ADB Latency",
             command=self.measure_adb_latency,
             bg="#262c3a",
             fg=fg,
             activebackground="#343c4f",
             activeforeground=fg,
-            relief="flat",
             padx=10,
             pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            font=(ui, 9),
+            **btn_opts,
         ).pack(side="right")
 
         # ADB Status line
-        self.adb_status_var = tk.StringVar(value="Prüfe ADB …")
+        self.adb_status_var = tk.StringVar(value="Checking ADB...")
         self.adb_status_lbl = tk.Label(
             adb_card,
             textvariable=self.adb_status_var,
-            font=("Consolas", 8),
+            font=(mono, 8),
             fg=muted,
             bg=card,
             anchor="w",
-            wraplength=610,
+            wraplength=630,
             justify="left",
         )
         self.adb_status_lbl.pack(fill="x", pady=(2, 0))
@@ -618,59 +716,132 @@ class TimingHelperApp:
 
         self.test_btn = tk.Button(
             btn_row,
-            text="10-Sekunden-Test starten",
+            text="Start 10-Second Test",
             command=self.toggle_test_mode,
             bg=accent,
             fg="#ffffff",
             activebackground="#3b74e0",
             activeforeground="#ffffff",
-            relief="flat",
             padx=12,
             pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
+            font=(ui, 9, "bold"),
+            **btn_opts,
         )
         self.test_btn.pack(side="left")
 
         tk.Button(
             btn_row,
-            text="Test-Ton",
+            text="Test Beep",
             command=lambda: self._play_beep(1760, 180),
             bg="#262c3a",
             fg=fg,
             activebackground="#343c4f",
             activeforeground=fg,
-            relief="flat",
             padx=10,
             pady=6,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            font=(ui, 9),
+            **btn_opts,
         ).pack(side="left", padx=(8, 0))
 
         self.reaction_var = tk.StringVar(
-            value="Hinweis: Im 10-Sekunden-Test wird nur geklickt, wenn „ADB Auto-Tap SCHARF“ aktiv ist."
+            value='Note: During the 10-second test, ADB only taps if "ARM ADB Auto-Tap" is enabled.'
         )
         tk.Label(
             test_card,
             textvariable=self.reaction_var,
-            font=("Segoe UI", 9),
+            font=(ui, 9),
             fg=muted,
             bg=card,
-            wraplength=610,
+            wraplength=630,
             justify="left",
         ).pack(anchor="w", pady=(6, 0))
 
         # Footer Hint
         tk.Label(
             self.root,
-            text="HyperOS-Pflicht: Entwickleroptionen -> „USB-Debugging (Sicherheitseinstellungen)“ aktivieren, "
-            "sonst blockiert Android den ADB-Tap.\nDisplay vor 17:00 Uhr wach halten und die Xiaomi Community App "
-            "auf der Seite „Bootloader entsperren“ geöffnet lassen.",
-            font=("Segoe UI", 8),
+            text='HyperOS Requirement: Enable Developer Options -> "USB debugging (Security settings)", '
+            "otherwise Android blocks ADB taps.\nKeep your phone screen awake before 00:00 Beijing Time "
+            'with the Xiaomi Community app open on the "Unlock bootloader" page.',
+            font=(ui, 8),
             fg=muted,
             bg=bg,
             justify="left",
         ).pack(fill="x", padx=20, pady=(0, 10))
+
+    # --- Cross-platform audio ---
+
+    def _get_or_create_wav(self, freq: int, duration_ms: int) -> str:
+        key = (freq, duration_ms)
+        with self._wav_lock:
+            existing = self._wav_cache.get(key)
+            if existing and os.path.isfile(existing):
+                return existing
+
+            sample_rate = 22050
+            n_samples = int(sample_rate * (duration_ms / 1000.0))
+            amp = 12000
+            fade = min(int(sample_rate * 0.008), max(1, n_samples // 4))
+
+            frames = bytearray()
+            for i in range(n_samples):
+                env = 1.0
+                if i < fade:
+                    env = i / fade
+                elif i > n_samples - fade:
+                    env = (n_samples - i) / fade
+                val = int(
+                    amp * env * math.sin(2.0 * math.pi * freq * (i / sample_rate))
+                )
+                frames.extend(struct.pack("<h", val))
+
+            fd, path = tempfile.mkstemp(prefix=f"beijing_beep_{freq}_", suffix=".wav")
+            os.close(fd)
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(bytes(frames))
+
+            self._wav_cache[key] = path
+            return path
+
+    def _play_beep(self, freq: int, duration_ms: int) -> None:
+        if not self.sound_enabled.get():
+            return
+
+        if IS_WINDOWS and winsound is not None:
+            threading.Thread(
+                target=winsound.Beep,
+                args=(freq, duration_ms),
+                daemon=True,
+            ).start()
+            return
+
+        if self.linux_player:
+            def play_linux() -> None:
+                try:
+                    wav_path = self._get_or_create_wav(freq, duration_ms)
+                    subprocess.run(
+                        [self.linux_player, wav_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                    )
+                except Exception:
+                    self.root.after(0, self.root.bell)
+
+            threading.Thread(target=play_linux, daemon=True).start()
+        else:
+            self.root.after(0, self.root.bell)
+
+    def _cleanup_wav_cache(self) -> None:
+        with self._wav_lock:
+            for path in self._wav_cache.values():
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self._wav_cache.clear()
 
     # --- ADB helpers ---
 
@@ -689,7 +860,7 @@ class TimingHelperApp:
                 pass
 
     def _ensure_adb_shell_warm(self, serial: str) -> None:
-        """Öffnet eine persistente `adb shell` Pipe, damit beim Auslösen kein Prozess-Start-Overhead entsteht."""
+        """Keep a persistent `adb shell` pipe open to eliminate process startup overhead on trigger."""
         if not self.adb_path or not serial:
             return
         if (
@@ -707,7 +878,7 @@ class TimingHelperApp:
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
-                creationflags=CREATE_NO_WINDOW,
+                **_subprocess_kwargs(),
             )
             self.adb_shell_proc = proc
             self.adb_shell_serial = serial
@@ -716,7 +887,7 @@ class TimingHelperApp:
             self.adb_shell_serial = None
 
     def _fire_adb_tap(self, serial: str, x: int, y: int) -> tuple[bool, float, str]:
-        """Sendet exakt EINEN `input tap x y` über die vorgewärmte Pipe (Fallback: normaler adb-Aufruf)."""
+        """Send exactly ONE `input tap x y` over the warm pipe (fallback: standard adb call)."""
         t0 = time.perf_counter()
         proc = self.adb_shell_proc
         if (
@@ -729,12 +900,16 @@ class TimingHelperApp:
                 proc.stdin.write(f"input tap {x} {y}\n")
                 proc.stdin.flush()
                 dt_ms = (time.perf_counter() - t0) * 1000.0
-                return True, dt_ms, f"ADB-Tap ({x}, {y}) per vorgewärmter Pipe gesendet ({dt_ms:.1f} ms)"
+                return (
+                    True,
+                    dt_ms,
+                    f"ADB tap ({x}, {y}) sent via warm pipe ({dt_ms:.1f} ms)",
+                )
             except Exception:
                 self._close_adb_shell()
 
         if not self.adb_path:
-            return False, 0.0, "adb.exe nicht gefunden!"
+            return False, 0.0, "adb binary not found!"
         try:
             res = run_adb(
                 self.adb_path,
@@ -744,20 +919,25 @@ class TimingHelperApp:
             )
             dt_ms = (time.perf_counter() - t0) * 1000.0
             if res.returncode == 0 and "SecurityException" not in res.stderr:
-                return True, dt_ms, f"ADB-Tap ({x}, {y}) gesendet ({dt_ms:.0f} ms)"
+                return True, dt_ms, f"ADB tap ({x}, {y}) sent ({dt_ms:.0f} ms)"
             err = (res.stderr or res.stdout).strip()
-            return False, dt_ms, f"ADB-Tap fehlgeschlagen: {err}"
+            return False, dt_ms, f"ADB tap failed: {err}"
         except Exception as exc:
-            return False, 0.0, f"ADB-Fehler: {exc}"
+            return False, 0.0, f"ADB error: {exc}"
 
     def refresh_adb_devices(self) -> None:
         if not self.adb_path:
+            install_hint = (
+                "winget install Google.PlatformTools"
+                if IS_WINDOWS
+                else "install android-tools / adb via your package manager"
+            )
             self._set_adb_status(
-                "adb.exe nicht gefunden. Bitte Android Platform Tools installieren.",
+                f"adb not found. Please install Android Platform Tools ({install_hint}).",
                 "#ff6b6b",
             )
             return
-        self._set_adb_status("Suche ADB-Geräte …", "#f5c542")
+        self._set_adb_status("Searching for ADB devices...", "#f5c542")
 
         def worker() -> None:
             try:
@@ -770,7 +950,7 @@ class TimingHelperApp:
                 self.root.after(0, lambda: self._apply_device_list(devs))
             except Exception as exc:
                 self.root.after(
-                    0, lambda: self._set_adb_status(f"ADB-Fehler: {exc}", "#ff6b6b")
+                    0, lambda: self._set_adb_status(f"ADB error: {exc}", "#ff6b6b")
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -785,7 +965,7 @@ class TimingHelperApp:
         else:
             self.selected_device.set("")
             self._set_adb_status(
-                "Kein ADB-Gerät verbunden. Handy per USB anstecken oder WLAN-ADB (IP:Port) verbinden.",
+                "No ADB device connected. Plug in via USB or connect via Wi-Fi ADB (IP:Port).",
                 "#f5c542",
             )
 
@@ -819,22 +999,25 @@ class TimingHelperApp:
                         self.wifi_addr_var.set(f"{wifi_ip}:5555")
                     if adb_in == "1":
                         self._set_adb_status(
-                            f"Verbunden: {model or serial} ({serial}) | "
-                            f"USB-Debugging (Sicherheit): AKTIV | Button: ({self.tap_x_var.get()}, {self.tap_y_var.get()})",
+                            f"Connected: {model or serial} ({serial}) | "
+                            f"USB Debugging (Security): ACTIVE | Button: ({self.tap_x_var.get()}, {self.tap_y_var.get()})",
                             "#38d996",
                         )
                     else:
                         self._set_adb_status(
-                            f"Verbunden: {model or serial} ({serial}) | "
-                            f"ACHTUNG: „USB-Debugging (Sicherheitseinstellungen)“ ist AUS (persist.security.adbinput={adb_in or '0'})! "
-                            f"Bitte in Entwickleroptionen aktivieren.",
+                            f"Connected: {model or serial} ({serial}) | "
+                            f'WARNING: "USB debugging (Security settings)" is OFF (persist.security.adbinput={adb_in or "0"})! '
+                            f"Enable it in Developer Options.",
                             "#ff6b6b",
                         )
 
                 self.root.after(0, update_ui)
             except Exception as exc:
                 self.root.after(
-                    0, lambda: self._set_adb_status(f"Geräte-Check fehlgeschlagen: {exc}", "#ff6b6b")
+                    0,
+                    lambda: self._set_adb_status(
+                        f"Device check failed: {exc}", "#ff6b6b"
+                    ),
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -842,12 +1025,12 @@ class TimingHelperApp:
     def enable_wifi_from_usb(self) -> None:
         serial = self.selected_device.get()
         if not self.adb_path or not serial:
-            self._set_adb_status("Erst ein USB-Gerät verbinden.", "#f5c542")
+            self._set_adb_status("Connect a USB device first.", "#f5c542")
             return
         if ":" in serial:
-            self._set_adb_status(f"Bereits per WLAN verbunden ({serial}).", "#38d996")
+            self._set_adb_status(f"Already connected via Wi-Fi ({serial}).", "#38d996")
             return
-        self._set_adb_status("Aktiviere WLAN-ADB auf Port 5555 …", "#f5c542")
+        self._set_adb_status("Enabling Wi-Fi ADB on port 5555...", "#f5c542")
 
         def worker() -> None:
             try:
@@ -857,7 +1040,7 @@ class TimingHelperApp:
                     self.root.after(
                         0,
                         lambda: self._set_adb_status(
-                            "Keine WLAN-IP auf dem Handy gefunden. Ist WLAN an?",
+                            "No Wi-Fi IP found on device. Is Wi-Fi turned on?",
                             "#ff6b6b",
                         ),
                     )
@@ -865,15 +1048,13 @@ class TimingHelperApp:
                 ip = ip_match.group(1)
                 run_adb(self.adb_path, ["tcpip", "5555"], serial, timeout=8.0)
                 time.sleep(1.2)
-                conn = run_adb(
-                    self.adb_path, ["connect", f"{ip}:5555"], timeout=8.0
-                )
+                conn = run_adb(self.adb_path, ["connect", f"{ip}:5555"], timeout=8.0)
                 msg = (conn.stdout or conn.stderr).strip()
 
                 def done() -> None:
                     self.wifi_addr_var.set(f"{ip}:5555")
                     self._set_adb_status(
-                        f"WLAN-ADB: {msg} — Du kannst das USB-Kabel jetzt abziehen und oben {ip}:5555 wählen.",
+                        f"Wi-Fi ADB: {msg} — You can now unplug USB and select {ip}:5555 above.",
                         "#38d996" if "connected" in msg.lower() else "#f5c542",
                     )
                     self.refresh_adb_devices()
@@ -881,7 +1062,10 @@ class TimingHelperApp:
                 self.root.after(0, done)
             except Exception as exc:
                 self.root.after(
-                    0, lambda: self._set_adb_status(f"WLAN-Setup Fehler: {exc}", "#ff6b6b")
+                    0,
+                    lambda: self._set_adb_status(
+                        f"Wi-Fi setup error: {exc}", "#ff6b6b"
+                    ),
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -889,9 +1073,11 @@ class TimingHelperApp:
     def connect_wifi_adb(self) -> None:
         addr = self.wifi_addr_var.get().strip()
         if not self.adb_path or not addr:
-            self._set_adb_status("Bitte IP:Port eingeben (z. B. 192.168.178.42:5555).", "#f5c542")
+            self._set_adb_status(
+                "Please enter IP:Port (e.g., 192.168.178.42:5555).", "#f5c542"
+            )
             return
-        self._set_adb_status(f"Verbinde mit {addr} …", "#f5c542")
+        self._set_adb_status(f"Connecting to {addr}...", "#f5c542")
 
         def worker() -> None:
             try:
@@ -901,14 +1087,17 @@ class TimingHelperApp:
                 def done() -> None:
                     ok = "connected" in msg.lower()
                     self._set_adb_status(
-                        f"WLAN-ADB: {msg}", "#38d996" if ok else "#ff6b6b"
+                        f"Wi-Fi ADB: {msg}", "#38d996" if ok else "#ff6b6b"
                     )
                     self.refresh_adb_devices()
 
                 self.root.after(0, done)
             except Exception as exc:
                 self.root.after(
-                    0, lambda: self._set_adb_status(f"Verbindungsfehler: {exc}", "#ff6b6b")
+                    0,
+                    lambda: self._set_adb_status(
+                        f"Connection error: {exc}", "#ff6b6b"
+                    ),
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -916,27 +1105,28 @@ class TimingHelperApp:
     def detect_apply_button(self) -> None:
         serial = self.selected_device.get()
         if not self.adb_path or not serial:
-            self._set_adb_status("Kein ADB-Gerät ausgewählt.", "#f5c542")
+            self._set_adb_status("No ADB device selected.", "#f5c542")
             return
-        self._set_adb_status("Lese aktuellen Bildschirm per uiautomator …", "#f5c542")
+        self._set_adb_status("Reading current screen via uiautomator...", "#f5c542")
 
         def worker() -> None:
             try:
+                dump_path = "/sdcard/_beijing_timer_ui.xml"
                 run_adb(
                     self.adb_path,
-                    ["shell", "uiautomator", "dump", "/sdcard/_oneos_ui.xml"],
+                    ["shell", "uiautomator", "dump", dump_path],
                     serial,
                     timeout=10.0,
                 )
                 xml_res = run_adb(
                     self.adb_path,
-                    ["shell", "cat", "/sdcard/_oneos_ui.xml"],
+                    ["shell", "cat", dump_path],
                     serial,
                     timeout=8.0,
                 )
                 run_adb(
                     self.adb_path,
-                    ["shell", "rm", "-f", "/sdcard/_oneos_ui.xml"],
+                    ["shell", "rm", "-f", dump_path],
                     serial,
                     timeout=5.0,
                 )
@@ -948,7 +1138,7 @@ class TimingHelperApp:
                         self.tap_x_var.set(cx)
                         self.tap_y_var.set(cy)
                         self._set_adb_status(
-                            f"Button erkannt: „{label}“ -> Koordinaten ({cx}, {cy}) gespeichert!",
+                            f'Button detected: "{label}" -> Coordinates ({cx}, {cy}) saved!',
                             "#38d996",
                         )
 
@@ -957,14 +1147,17 @@ class TimingHelperApp:
                     self.root.after(
                         0,
                         lambda: self._set_adb_status(
-                            "Button nicht auf dem aktuellen Bildschirm gefunden. "
-                            "Bitte in der Xiaomi Community App die Seite „Bootloader entsperren“ öffnen.",
+                            "Button not found on current screen. "
+                            'Please open "Unlock bootloader" in the Xiaomi Community app.',
                             "#ff6b6b",
                         ),
                     )
             except Exception as exc:
                 self.root.after(
-                    0, lambda: self._set_adb_status(f"Erkennung fehlgeschlagen: {exc}", "#ff6b6b")
+                    0,
+                    lambda: self._set_adb_status(
+                        f"Detection failed: {exc}", "#ff6b6b"
+                    ),
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -972,9 +1165,9 @@ class TimingHelperApp:
     def measure_adb_latency(self) -> None:
         serial = self.selected_device.get()
         if not self.adb_path or not serial:
-            self._set_adb_status("Kein ADB-Gerät ausgewählt.", "#f5c542")
+            self._set_adb_status("No ADB device selected.", "#f5c542")
             return
-        self._set_adb_status("Messe ADB-Latenz …", "#f5c542")
+        self._set_adb_status("Measuring ADB latency...", "#f5c542")
 
         def worker() -> None:
             try:
@@ -988,13 +1181,16 @@ class TimingHelperApp:
                 self.root.after(
                     0,
                     lambda: self._set_adb_status(
-                        f"ADB-Latenz ({serial}): kalt ~{avg_cold:.0f} ms | vorgewärmte Pipe bereit (<5 ms Dispatch).",
+                        f"ADB Latency ({serial}): cold ~{avg_cold:.0f} ms | warm pipe ready (<5 ms dispatch).",
                         "#38d996",
                     ),
                 )
             except Exception as exc:
                 self.root.after(
-                    0, lambda: self._set_adb_status(f"Latenz-Messung fehlgeschlagen: {exc}", "#ff6b6b")
+                    0,
+                    lambda: self._set_adb_status(
+                        f"Latency test failed: {exc}", "#ff6b6b"
+                    ),
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1004,19 +1200,23 @@ class TimingHelperApp:
             serial = self.selected_device.get()
             if not serial:
                 self.adb_armed.set(False)
-                self._set_adb_status("Erst ein ADB-Gerät verbinden, bevor du scharf schaltest.", "#ff6b6b")
+                self._set_adb_status(
+                    "Connect an ADB device first before arming.", "#ff6b6b"
+                )
                 return
             self._ensure_adb_shell_warm(serial)
             self._arm_precision_trigger()
             self._set_adb_status(
-                f"SCHARF GESCHALTET: Einmaliger Tap ({self.tap_x_var.get()}, {self.tap_y_var.get()}) "
-                f"auf {serial} bei Countdown 0.000!",
+                f"ARMED: Single tap ({self.tap_x_var.get()}, {self.tap_y_var.get()}) "
+                f"on {serial} at countdown 0.000!",
                 "#ffd166",
             )
         else:
             self._cancel_precision_trigger()
             self._close_adb_shell()
-            self._set_adb_status("ADB Auto-Tap deaktiviert (nur visuelles/akustisches Signal).", "#94a0b8")
+            self._set_adb_status(
+                "ADB Auto-Tap disarmed (visual/audio cue only).", "#94a0b8"
+            )
 
     # --- High-precision background trigger (<1 ms jitter) ---
 
@@ -1036,7 +1236,9 @@ class TimingHelperApp:
         if self.test_target_utc is not None:
             target = self.test_target_utc
         else:
-            target = self._next_beijing_midnight_utc(now_ts) - (self.lead_ms.get() / 1000.0)
+            target = self._next_beijing_midnight_utc(now_ts) - (
+                self.lead_ms.get() / 1000.0
+            )
 
         if target <= now_ts:
             return
@@ -1075,14 +1277,17 @@ class TimingHelperApp:
             x, y = self.tap_x_var.get(), self.tap_y_var.get()
             ok, _dt, msg = self._fire_adb_tap(serial, x, y)
             actual_beijing = datetime.fromtimestamp(self.now_utc(), tz=BEIJING_TZ)
-            ts_str = actual_beijing.strftime("%H:%M:%S.") + f"{actual_beijing.microsecond // 1000:03d}"
+            ts_str = (
+                actual_beijing.strftime("%H:%M:%S.")
+                + f"{actual_beijing.microsecond // 1000:03d}"
+            )
 
             def post_ui() -> None:
-                self.last_flash_text = "ADB-TAP AUSGELÖST!" if ok else "ADB-FEHLER!"
+                self.last_flash_text = "ADB TAP FIRED!" if ok else "ADB ERROR!"
                 self.flash_until_mono = time.perf_counter() + 2.5
                 self.adb_armed.set(False)
                 self._set_adb_status(
-                    f"[{ts_str} Peking] {msg}", "#38d996" if ok else "#ff6b6b"
+                    f"[{ts_str} Beijing] {msg}", "#38d996" if ok else "#ff6b6b"
                 )
 
             self.root.after(0, post_ui)
@@ -1106,18 +1311,9 @@ class TimingHelperApp:
         if self.adb_armed.get():
             self._arm_precision_trigger()
 
-    def _play_beep(self, freq: int, duration_ms: int) -> None:
-        if not self.sound_enabled.get() or winsound is None:
-            return
-        threading.Thread(
-            target=winsound.Beep,
-            args=(freq, duration_ms),
-            daemon=True,
-        ).start()
-
     def start_ntp_sync(self) -> None:
         self.sync_btn.configure(state="disabled")
-        self.ntp_status_var.set("Synchronisiere mit NTP-Atomuhr …")
+        self.ntp_status_var.set("Syncing with NTP atomic clock...")
         self.ntp_status_lbl.configure(fg="#f5c542")
 
         def worker() -> None:
@@ -1140,7 +1336,7 @@ class TimingHelperApp:
                     else f"{sign}{abs_ms:.1f} ms"
                 )
                 msg = (
-                    f"NTP OK ({server}) | PC-Uhr-Abweichung: {off_str} "
+                    f"NTP OK ({server}) | PC Clock Offset: {off_str} "
                     f"| RTT: {self.ntp_delay_ms:.1f} ms"
                 )
                 self.root.after(0, lambda: self._finish_sync(msg, "#38d996"))
@@ -1148,7 +1344,7 @@ class TimingHelperApp:
                 self.root.after(
                     0,
                     lambda: self._finish_sync(
-                        f"NTP-Fehler (nutze PC-Uhr): {exc}", "#ff6b6b"
+                        f"NTP Error (using PC clock): {exc}", "#ff6b6b"
                     ),
                 )
 
@@ -1167,15 +1363,15 @@ class TimingHelperApp:
             self.test_go_time_mono = None
             self.last_beep_second = None
             self.go_triggered_for_target = None
-            self.test_btn.configure(text="Test abbrechen", bg="#d9534f")
+            self.test_btn.configure(text="Cancel Test", bg="#d9534f")
             if self.adb_armed.get():
                 self._arm_precision_trigger()
                 self.reaction_var.set(
-                    "Test läuft (10 s) mit SCHARFEM ADB-Tap! Bei 0.000 wird einmalig auf die Koordinaten getippt."
+                    "Test running (10 s) with ARMED ADB tap! Will tap the target coordinates once at 0.000."
                 )
             else:
                 self.reaction_var.set(
-                    "Test läuft (10 s) – drücke [Leertaste] beim grünen Signal (oder schalte ADB-Tap scharf)."
+                    "Test running (10 s) — press [Space] on the green signal (or arm ADB Auto-Tap)."
                 )
         else:
             self._stop_test_mode()
@@ -1184,7 +1380,7 @@ class TimingHelperApp:
         self.test_target_utc = None
         self.test_go_time_mono = None
         self.last_beep_second = None
-        self.test_btn.configure(text="10-Sekunden-Test starten", bg="#4f8cff")
+        self.test_btn.configure(text="Start 10-Second Test", bg="#4f8cff")
         if self.adb_armed.get():
             self._arm_precision_trigger()
 
@@ -1195,8 +1391,8 @@ class TimingHelperApp:
         if 0 <= reaction_ms <= 3000:
             suggested = int(round((reaction_ms + 150) / 25.0) * 25)
             self.reaction_var.set(
-                f"Manuelle Reaktionszeit: {reaction_ms:.0f} ms "
-                f"(für manuelles Tippen ca. -{suggested} ms; für ADB reicht meist -200 bis -350 ms)."
+                f"Manual reaction time: {reaction_ms:.0f} ms "
+                f"(for manual tapping use ~-{suggested} ms; for ADB -200 to -350 ms is usually enough)."
             )
             self.test_go_time_mono = None
 
@@ -1219,8 +1415,8 @@ class TimingHelperApp:
 
         beijing_dt = datetime.fromtimestamp(now_ts, tz=BEIJING_TZ)
         local_dt = datetime.fromtimestamp(now_ts).astimezone()
-        tz_name = local_dt.tzname() or "Lokal"
-        self.local_tz_title.set(f"LOKALE ZEIT ({tz_name})")
+        tz_name = local_dt.tzname() or "Local"
+        self.local_tz_title.set(f"LOCAL TIME ({tz_name})")
         self.beijing_time_var.set(
             beijing_dt.strftime("%H:%M:%S.") + f"{beijing_dt.microsecond // 1000:03d}"
         )
@@ -1233,20 +1429,22 @@ class TimingHelperApp:
             raw_target = self.test_target_utc
             trigger_target = raw_target
             self.mode_var.set(
-                "TEST-MODUS (ADB SCHARF!)" if self.adb_armed.get() else "TEST-MODUS (10-SEKUNDEN-ÜBUNG)"
+                "TEST MODE (ADB ARMED!)"
+                if self.adb_armed.get()
+                else "TEST MODE (10-SECOND PRACTICE)"
             )
             self.target_detail_var.set(
-                f"Ziel-Tap: ({self.tap_x_var.get()}, {self.tap_y_var.get()}) auf {self.selected_device.get() or '—'}"
+                f"Target Tap: ({self.tap_x_var.get()}, {self.tap_y_var.get()}) on {self.selected_device.get() or '—'}"
             )
         else:
             raw_target = self._next_beijing_midnight_utc(now_ts)
             trigger_target = raw_target - lead_sec
             target_local_dt = datetime.fromtimestamp(trigger_target).astimezone()
             raw_local_dt = datetime.fromtimestamp(raw_target).astimezone()
-            armed_tag = " [ADB SCHARF]" if self.adb_armed.get() else ""
-            self.mode_var.set(f"COUNTDOWN BIS TIPP-ZEITPUNKT{armed_tag}")
+            armed_tag = " [ADB ARMED]" if self.adb_armed.get() else ""
+            self.mode_var.set(f"COUNTDOWN TO TAP TIME{armed_tag}")
             self.target_detail_var.set(
-                f"Reset: {raw_local_dt.strftime('%H:%M:%S')} {tz_name} (00:00:00 Peking)  |  "
+                f"Reset: {raw_local_dt.strftime('%H:%M:%S')} {tz_name} (00:00:00 Beijing)  |  "
                 f"Trigger: {target_local_dt.strftime('%H:%M:%S.')}"
                 f"{target_local_dt.microsecond // 1000:03d}"
             )
@@ -1264,7 +1462,7 @@ class TimingHelperApp:
         if remaining <= 0.0 and self.go_triggered_for_target != trigger_target:
             self.go_triggered_for_target = trigger_target
             if not self.adb_armed.get():
-                self.last_flash_text = "JETZT TIPPEN!"
+                self.last_flash_text = "TAP NOW!"
             self.flash_until_mono = mono_now + 2.5
             self._play_beep(1760, 260)
             if self.test_target_utc is not None:
@@ -1302,6 +1500,7 @@ class TimingHelperApp:
     def _on_close(self) -> None:
         self._cancel_precision_trigger()
         self._close_adb_shell()
+        self._cleanup_wav_cache()
         self.root.destroy()
 
 
